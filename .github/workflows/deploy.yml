@@ -44,6 +44,7 @@ jobs:
           VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
           VITE_APP_ID: ${{ secrets.VITE_APP_ID || 'assofrais-app' }}
           VITE_TREASURER_EMAILS: ${{ secrets.VITE_TREASURER_EMAILS }}
+          VITE_RECAPTCHA_SITE_KEY: ${{ secrets.VITE_RECAPTCHA_SITE_KEY }}
         run: npm run build
 
       - name: Préparer GitHub Pages
