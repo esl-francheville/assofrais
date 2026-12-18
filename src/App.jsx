@@ -35,16 +35,13 @@ import {
   query,
   where
 } from 'firebase/firestore';
-import { getAI, getGenerativeModel, GoogleAIBackend } from 'firebase/ai';
-import { initializeAppCheck, ReCaptchaEnterpriseProvider } from 'firebase/app-check';
 
 // ============================================================================
-// 1. INITIALISATION FIREBASE SÉCURISÉE (VARIABLES .ENV / VERCEL OU CANVAS)
+// 1. INITIALISATION FIREBASE SÉCURISÉE (VARIABLES .ENV / GITHUB SECRETS OU CANVAS)
 // ============================================================================
 let firebaseApp = null;
 let auth = null;
 let db = null;
-let firebaseAI = null;
 let firebaseEnabled = false;
 
 const env = typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env : {};
@@ -77,23 +74,8 @@ try {
 
   if (resolvedConfig && resolvedConfig.apiKey) {
     firebaseApp = getApps().length > 0 ? getApps()[0] : initializeApp(resolvedConfig);
-    if (!isCanvasRuntime && env.VITE_RECAPTCHA_SITE_KEY) {
-      try {
-        initializeAppCheck(firebaseApp, {
-          provider: new ReCaptchaEnterpriseProvider(env.VITE_RECAPTCHA_SITE_KEY),
-          isTokenAutoRefreshEnabled: true
-        });
-      } catch (appCheckErr) {
-        console.warn('App Check non initialisé:', appCheckErr);
-      }
-    }
     auth = getAuth(firebaseApp);
     db = getFirestore(firebaseApp);
-    try {
-      firebaseAI = getAI(firebaseApp, { backend: new GoogleAIBackend() });
-    } catch (aiErr) {
-      console.warn('Firebase AI Logic non initialisé:', aiErr);
-    }
     firebaseEnabled = true;
   }
 } catch (err) {
@@ -161,7 +143,7 @@ const DEFAULT_SETTINGS = {
     '6': 0.665,
     '7': 0.697
   },
-  geminiApiKey: ''
+  openRouterApiKey: ''
 };
 
 const STATUS_CONFIG = {
@@ -349,264 +331,362 @@ const compressImageFile = (file) => {
 };
 
 /**
- * Analyse OCR structurée via l'API Gemini :
- * - Clé "AQ...." (Vertex AI Express Mode / Compte de service Google Cloud) :
- *   utilise https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent
- * - Clé "AIza..." (Google AI Studio) :
- *   utilise https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent
- * - Clé toujours transmise via l'en-tête HTTP "x-goog-api-key".
+ * Pré-traitement léger d'image pour améliorer la lisibilité OCR des tickets thermiques
+ * (conversion niveaux de gris + renforcement de contraste)
  */
-const fetchWithTimeout = async (url, options = {}, timeoutMs = 20000) => {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+const enhanceReceiptForOcr = (dataUrl) =>
+  new Promise((resolve) => {
+    const img = new Image();
+    img.onerror = () => resolve(dataUrl);
+    img.onload = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = img.width;
+        canvas.height = img.height;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0);
+        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const d = imageData.data;
+        const contrast = 1.35;
+        const intercept = 128 * (1 - contrast);
+        for (let i = 0; i < d.length; i += 4) {
+          const gray = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+          const boosted = Math.max(0, Math.min(255, gray * contrast + intercept));
+          d[i] = d[i + 1] = d[i + 2] = boosted;
+        }
+        ctx.putImageData(imageData, 0, 0);
+        resolve(canvas.toDataURL('image/png'));
+      } catch {
+        resolve(dataUrl);
+      }
+    };
+    img.src = dataUrl;
+  });
+
+/**
+ * Parseur multilingue (FR / EN / DE) pour tickets de caisse & factures (secours OCR local)
+ */
+const parseReceiptTextMultilingual = (rawText, categories = []) => {
+  const text = String(rawText || '').replace(/\r/g, '\n');
+  const lines = text
+    .split('\n')
+    .map((l) => l.replace(/\s+/g, ' ').trim())
+    .filter((l) => l.length >= 2);
+
+  // 1. Extraction de la date (FR / EN / DE)
+  let date = '';
+  const dmyMatch = text.match(/\b([0-3]?\d)[/.\-]([0-1]?\d)[/.\-](20\d{2}|\d{2})\b/);
+  if (dmyMatch) {
+    const dd = dmyMatch[1].padStart(2, '0');
+    const mm = dmyMatch[2].padStart(2, '0');
+    const yyyy = dmyMatch[3].length === 2 ? `20${dmyMatch[3]}` : dmyMatch[3];
+    if (Number(mm) >= 1 && Number(mm) <= 12 && Number(dd) >= 1 && Number(dd) <= 31) {
+      date = `${yyyy}-${mm}-${dd}`;
+    }
+  }
+  if (!date) {
+    const isoMatch = text.match(/\b(20\d{2})[/.\-]([0-1]\d)[/.\-]([0-3]\d)\b/);
+    if (isoMatch) date = `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+  }
+  if (!date) {
+    const months = {
+      jan: '01', janv: '01', janvier: '01', january: '01', januar: '01',
+      feb: '02', fev: '02', fevr: '02', fevrier: '02', february: '02', februar: '02',
+      mar: '03', mars: '03', march: '03', marz: '03',
+      apr: '04', avr: '04', avril: '04', april: '04',
+      may: '05', mai: '05',
+      jun: '06', juin: '06', june: '06', juni: '06',
+      jul: '07', juil: '07', juillet: '07', july: '07', juli: '07',
+      aug: '08', aout: '08', august: '08',
+      sep: '09', sept: '09', septembre: '09', september: '09',
+      oct: '10', okt: '10', octobre: '10', october: '10', oktober: '10',
+      nov: '11', novembre: '11', november: '11',
+      dec: '12', dez: '12', decembre: '12', december: '12', dezember: '12'
+    };
+    const norm = text
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
+    const dMonthY = norm.match(/\b([0-3]?\d)\.?\s+([a-z]{3,9})\.?\s+(20\d{2})\b/);
+    const monthDY = norm.match(/\b([a-z]{3,9})\.?\s+([0-3]?\d),?\s+(20\d{2})\b/);
+    if (dMonthY && months[dMonthY[2]]) {
+      date = `${dMonthY[3]}-${months[dMonthY[2]]}-${dMonthY[1].padStart(2, '0')}`;
+    } else if (monthDY && months[monthDY[1]]) {
+      date = `${monthDY[3]}-${months[monthDY[1]]}-${monthDY[2].padStart(2, '0')}`;
+    }
+  }
+
+  // 2. Extraction du montant total TTC (FR / EN / DE)
+  const extractAmountsFromLine = (line) => {
+    const matches = [
+      ...line.matchAll(
+        /(?:^|[^\d])(?:€|\$|£|eur|usd|gbp|chf)?\s*(\d{1,4}(?:[ \u00A0]\d{3})*[.,]\d{2})(?:\s*(?:€|\$|£|eur|usd|gbp|chf))?(?!\d)/gi
+      )
+    ];
+    return matches
+      .map((m) => parseFloat(m[1].replace(/[ \u00A0]/g, '').replace(',', '.')))
+      .filter((n) => !isNaN(n) && n > 0 && n < 50000);
+  };
+
+  let amount = undefined;
+  const totalRegex =
+    /\b(total\s*ttc|net\s*[aà]\s*payer|total\s*[aà]\s*payer|montant\s*(?:ttc|cb|d[uû])|grand\s*total|amount\s*due|balance\s*due|total\b|summe|gesamt(?:betrag)?|zu\s*zahlen|brutto|carte\s*bancaire|\bcb\b|ec-karte|a\s*payer)/i;
+  const ignoreTotalRegex =
+    /\b(tva|vat|mwst|ust|h\.?t\.?|netto|subtotal|sub-total|sous[\s-]*total|rendu|change|rückgeld|remise|discount|rabatt|fid[eé]lit[eé]|articles?)\b/i;
+
+  const totalCandidates = [];
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (totalRegex.test(l) && !ignoreTotalRegex.test(l)) {
+      const nums = extractAmountsFromLine(l);
+      if (nums.length > 0) {
+        totalCandidates.push(Math.max(...nums));
+      } else if (lines[i + 1]) {
+        const nextNums = extractAmountsFromLine(lines[i + 1]);
+        if (nextNums.length > 0) totalCandidates.push(Math.max(...nextNums));
+      }
+    }
+  }
+
+  if (totalCandidates.length > 0) {
+    amount = Math.max(...totalCandidates);
+  } else {
+    const currencyAmounts = [];
+    for (const l of lines) {
+      if (/[€$£]|\b(?:eur|usd|gbp|chf)\b/i.test(l)) currencyAmounts.push(...extractAmountsFromLine(l));
+    }
+    if (currencyAmounts.length > 0) {
+      amount = Math.max(...currencyAmounts);
+    } else {
+      const allAmounts = lines.flatMap(extractAmountsFromLine);
+      if (allAmounts.length > 0) amount = Math.max(...allAmounts);
+    }
+  }
+
+  // 3. Extraction du nom du commerçant (en-tête du ticket)
+  const noiseLine =
+    /\b(ticket|facture|receipt|invoice|quittung|rechnung|beleg|justificatif|siret|siren|tva|vat|ust-id|tel|t[eé]l|phone|www\.|http|@|rue\b|avenue\b|av\.|bd\b|boulevard|place\b|chemin\b|street|str\.|straße|strasse|cedex|merci|thank|danke|bienvenue|welcome|willkommen|client|caisse|kasse|date\b|datum\b|heure\b|\d{5})\b/i;
+  let merchant = '';
+  for (const l of lines.slice(0, 7)) {
+    const letters = (l.match(/[A-Za-zÀ-ÿ]/g) || []).length;
+    const digits = (l.match(/\d/g) || []).length;
+    if (letters >= 3 && letters >= digits && !noiseLine.test(l)) {
+      merchant = l.replace(/^[^A-Za-zÀ-ÿ0-9]+|[^A-Za-zÀ-ÿ0-9]+$/g, '').trim();
+      break;
+    }
+  }
+  if (merchant && merchant === merchant.toUpperCase() && merchant.length > 4) {
+    merchant = merchant
+      .toLowerCase()
+      .replace(/(^|\s|[-'’])([a-zà-ÿ])/g, (_, sep, ch) => sep + ch.toUpperCase());
+  }
+
+  // 4. Catégorie par mots-clés (FR / EN / DE)
+  const fullNorm = text
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+
+  const pickCategory = (keywords, targetNames) => {
+    if (!keywords.some((kw) => fullNorm.includes(kw))) return '';
+    return categories.find((c) => targetNames.some((t) => c.toLowerCase().includes(t))) || '';
+  };
+
+  const category =
+    pickCategory(
+      [
+        'brasserie', 'restaurant', 'boulangerie', 'cafe', 'bistrot', 'pizzeria', 'creperie', 'traiteur',
+        'formule midi', 'menu', 'dejeuner', 'diner', 'bakery', 'coffee', 'lunch', 'dinner', 'backerei',
+        'gasthof', 'imbiss', 'mcdo', 'burger', 'carrefour', 'intermarche', 'leclerc', 'monoprix', 'super u', 'lidl', 'rewe', 'edeka', 'aldi'
+      ],
+      ['repas']
+    ) ||
+    pickCategory(
+      [
+        'sncf', 'ter ', 'tgv', 'peage', 'autoroute', 'aprr', 'vinci', 'sanef', 'parking', 'stationnement',
+        'carburant', 'gazole', 'sp95', 'sp98', 'essence', 'totalenergies', 'uber', 'taxi', 'ratp', 'tcl',
+        'train', 'flight', 'airline', 'fuel', 'petrol', 'diesel', 'shell', 'aral', 'tankstelle', 'deutsche bahn', 'bahn', 'db ', 'parkhaus'
+      ],
+      ['transport']
+    ) ||
+    pickCategory(
+      ['hotel', 'ibis', 'novotel', 'kyriad', 'b&b', 'airbnb', 'nuitee', 'sejour', 'chambre', 'room', 'stay', 'ubernachtung', 'zimmer'],
+      ['hébergement', 'hebergement']
+    ) ||
+    pickCategory(
+      ['bureau vallee', 'papeterie', 'ramette', 'marqueur', 'stylo', 'imprimerie', 'cartouche', 'enveloppe', 'poste', 'timbre', 'colissimo', 'stationery', 'office', 'postage', 'schreibwaren', 'buromaterial'],
+      ['fourniture']
+    ) ||
+    pickCategory(
+      ['decathlon', 'intersport', 'go sport', 'leroy merlin', 'castorama', 'bricorama', 'brico', 'equipement', 'ballon', 'chasuble', 'trophee', 'hardware', 'obi', 'hornbach', 'bauhaus'],
+      ['matériel', 'materiel']
+    ) ||
+    '';
+
+  return {
+    date,
+    merchant,
+    amount,
+    category,
+    description: ''
+  };
+};
+
+/**
+ * Niveau 2 (Secours automatique) : OCR 100 % local multilingue (FR + EN + DE) via Tesseract.js
+ */
+const analyzeReceiptLocally = async (dataUrl, categories, onProgress) => {
+  const enhanced = await enhanceReceiptForOcr(dataUrl);
+  const { createWorker } = await import('tesseract.js');
+
+  const worker = await createWorker(['fra', 'eng', 'deu'], 1, {
+    logger: (m) => {
+      if (m?.status === 'recognizing text' && typeof m.progress === 'number') {
+        onProgress?.(Math.round(m.progress * 100));
+      }
+    }
+  });
+
   try {
-    return await fetch(url, { ...options, signal: controller.signal });
+    const { data } = await worker.recognize(enhanced);
+    return parseReceiptTextMultilingual(data?.text || '', categories);
+  } finally {
+    await worker.terminate();
+  }
+};
+
+/**
+ * Niveau 1 (Principal) : IA Vision multilingue gratuite via OpenRouter (openrouter/free)
+ * Compatible CORS navigateur, sans carte bancaire, comprend FR / EN / DE / ES...
+ */
+const extractJsonObject = (rawText) => {
+  const cleaned = String(rawText || '')
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  const start = cleaned.indexOf('{');
+  const end = cleaned.lastIndexOf('}');
+  if (start === -1 || end === -1 || end <= start) {
+    throw new Error('Format JSON non reconnu dans la réponse IA.');
+  }
+  return JSON.parse(cleaned.slice(start, end + 1));
+};
+
+const analyzeReceiptWithOpenRouter = async (dataUrl, categories, apiKey) => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 28000);
+
+  const prompt = `Analyse ce justificatif de note de frais (ticket de caisse ou facture, quelle que soit sa langue : français, anglais, allemand, espagnol, etc.) pour une association française.
+Réponds UNIQUEMENT avec un objet JSON valide (aucun texte autour) contenant exactement ces 5 clés :
+{
+  "date": "YYYY-MM-DD (ou chaîne vide si introuvable)",
+  "merchant": "nom du commerçant ou fournisseur",
+  "amount": 0.00,
+  "category": "choisis exactement une catégorie parmi : ${categories.join(', ')}",
+  "description": "courte description en français (ex: Déjeuner réunion bureau)"
+}`;
+
+  try {
+    const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': typeof window !== 'undefined' ? window.location.origin : 'https://assofrais.app',
+        'X-Title': 'AssoFrais'
+      },
+      body: JSON.stringify({
+        model: 'openrouter/free',
+        temperature: 0.1,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: prompt },
+              { type: 'image_url', image_url: { url: dataUrl } }
+            ]
+          }
+        ]
+      })
+    });
+
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || payload?.error) {
+      throw new Error(payload?.error?.message || `Statut OpenRouter ${response.status}`);
+    }
+
+    const content = payload?.choices?.[0]?.message?.content;
+    const text = Array.isArray(content)
+      ? content.map((c) => c?.text || '').join('\n')
+      : String(content || '');
+
+    return {
+      data: extractJsonObject(text),
+      modelUsed: payload?.model || 'openrouter/free'
+    };
   } finally {
     clearTimeout(timer);
   }
 };
 
-const buildGeminiEndpoint = (provider, modelId) => {
-  const cleanId = String(modelId).replace(/^models\//, '');
-  if (provider === 'vertex') {
-    return `https://aiplatform.googleapis.com/v1/publishers/google/models/${encodeURIComponent(cleanId)}:generateContent`;
+const testOpenRouterKey = async (apiKey) => {
+  const trimmed = String(apiKey || '').trim();
+  if (!trimmed) throw new Error('Saisissez votre clé OpenRouter avant de tester.');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 18000);
+  try {
+    const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        Authorization: `Bearer ${trimmed}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': typeof window !== 'undefined' ? window.location.origin : 'https://assofrais.app',
+        'X-Title': 'AssoFrais'
+      },
+      body: JSON.stringify({
+        model: 'openrouter/free',
+        max_tokens: 16,
+        messages: [{ role: 'user', content: 'Réponds uniquement OK.' }]
+      })
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || payload?.error) {
+      throw new Error(payload?.error?.message || `Statut OpenRouter ${response.status}`);
+    }
+    return payload?.model || 'openrouter/free';
+  } finally {
+    clearTimeout(timer);
   }
-  return `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanId)}:generateContent`;
 };
 
-const callGeminiGenerate = async (apiKey, bodyPayload, preferredModels) => {
-  const isExpressVertexKey = String(apiKey || '').startsWith('AQ.');
-  const authHeaders = apiKey ? { 'x-goog-api-key': apiKey } : {};
-
-  const providerOrder = isCanvasRuntime
-    ? ['aistudio']
-    : isExpressVertexKey
-    ? ['vertex', 'aistudio']
-    : ['aistudio', 'vertex'];
-
-  const models =
-    preferredModels ||
-    (isCanvasRuntime
-      ? ['gemini-3-flash-preview', 'gemini-2.5-flash']
-      : ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-3-flash-preview']);
-
-  let lastError = null;
-
-  for (const provider of providerOrder) {
-    for (const modelId of models) {
-      const apiUrl = buildGeminiEndpoint(provider, modelId);
-      const response = await fetchWithTimeout(apiUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify(bodyPayload)
-      });
-
-      if (response.ok) {
-        const result = await response.json();
-        const rawText = result?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-        return { provider, modelId, rawText };
-      }
-
-      const errJson = await response.json().catch(() => null);
-      const msg = errJson?.error?.message || `Statut API ${response.status}`;
-
-      if (response.status === 429) {
-        throw new Error('Quota gratuit Gemini temporairement atteint. Réessayez dans une minute.');
-      }
-      lastError = new Error(msg);
-
-      // Si 401/403 sur ce provider, inutile d'essayer d'autres modèles sur le même provider
-      if (response.status === 401 || response.status === 403) {
-        break;
-      }
-      // Si 400 (mauvaise requête / clé invalide), on essaie l'autre provider au cas où
-      if (response.status === 400) {
-        break;
-      }
-    }
+/**
+ * Point d'entrée hybride :
+ * 1) Utilise l'IA Vision multilingue gratuite (OpenRouter) si une clé est configurée.
+ * 2) Bascule automatiquement sur l'OCR local multilingue (FR/EN/DE) sinon ou en cas de quota atteint.
+ */
+const analyzeReceiptSmart = async (dataUrl, categories, openRouterApiKey, onProgress) => {
+  if (!dataUrl || !String(dataUrl).includes(',')) {
+    throw new Error('Image invalide pour analyse.');
   }
 
-  // Fallback dynamique ListModels pour clés AI Studio
-  if (!isCanvasRuntime && !isExpressVertexKey) {
+  const trimmedKey = String(openRouterApiKey || '').trim();
+  if (trimmedKey) {
     try {
-      const listRes = await fetchWithTimeout(
-        'https://generativelanguage.googleapis.com/v1beta/models',
-        { headers: authHeaders },
-        12000
-      );
-      if (listRes.ok) {
-        const listData = await listRes.json();
-        const available = (listData?.models || [])
-          .filter(
-            (m) =>
-              Array.isArray(m.supportedGenerationMethods) &&
-              m.supportedGenerationMethods.includes('generateContent') &&
-              /gemini/i.test(m.name || '')
-          )
-          .sort((a, b) => (/flash/i.test(a.name) ? 0 : 1) - (/flash/i.test(b.name) ? 0 : 1));
-
-        for (const m of available.slice(0, 2)) {
-          const cleanId = String(m.name).replace(/^models\//, '');
-          const response = await fetchWithTimeout(buildGeminiEndpoint('aistudio', cleanId), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...authHeaders },
-            body: JSON.stringify(bodyPayload)
-          });
-          if (response.ok) {
-            const result = await response.json();
-            const rawText = result?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-            return { provider: 'aistudio', modelId: cleanId, rawText };
-          }
-        }
-      }
-    } catch {
-      // ignore
+      const { data, modelUsed } = await analyzeReceiptWithOpenRouter(dataUrl, categories, trimmedKey);
+      return { data, engine: 'ai', detail: modelUsed };
+    } catch (aiErr) {
+      console.warn('IA Vision indisponible, bascule sur OCR local:', aiErr?.message || aiErr);
+      const localData = await analyzeReceiptLocally(dataUrl, categories, onProgress);
+      return { data: localData, engine: 'ocr-fallback', detail: aiErr?.message || '' };
     }
   }
 
-  throw lastError || new Error("Impossible d'analyser le justificatif.");
-};
-
-const analyzeReceiptWithGemini = async (dataUrl, categories, customApiKey = '') => {
-  const base64Parts = String(dataUrl || '').split(',');
-  if (base64Parts.length < 2) throw new Error('Image invalide pour analyse.');
-
-  const header = base64Parts[0];
-  const base64Data = base64Parts[1];
-  const mimeMatch = header.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64$/);
-  const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
-
-  const prompt = `Analyse ce justificatif de note de frais (ticket de caisse ou facture) pour une association française.
-Extrais les informations suivantes au format JSON :
-- date : date du justificatif au format YYYY-MM-DD (vide si introuvable)
-- merchant : nom du commerçant ou fournisseur
-- amount : montant total TTC payé (nombre décimal, ex: 24.50)
-- category : choisis la catégorie la plus pertinente parmi : ${categories.join(', ')}
-- description : courte description en français (ex: "Déjeuner réunion bureau")`;
-
-  const responseSchema = {
-    type: 'object',
-    properties: {
-      date: { type: 'string' },
-      merchant: { type: 'string' },
-      amount: { type: 'number' },
-      category: { type: 'string' },
-      description: { type: 'string' }
-    }
-  };
-
-  // Chemin principal en production : Firebase AI Logic (gratuit plan Spark, aucune clé API séparée)
-  if (!isCanvasRuntime && firebaseAI) {
-    const models = ['gemini-3.8-flash', 'gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-2.5-flash-lite'];
-    let lastErr = null;
-    for (const modelName of models) {
-      try {
-        const model = getGenerativeModel(firebaseAI, {
-          model: modelName,
-          generationConfig: {
-            responseMimeType: 'application/json',
-            responseSchema
-          }
-        });
-        const result = await model.generateContent([
-          prompt,
-          { inlineData: { data: base64Data, mimeType } }
-        ]);
-        const rawText = result?.response?.text?.() || '';
-        const cleaned = String(rawText)
-          .replace(/^```(?:json)?\s*/i, '')
-          .replace(/\s*```$/i, '')
-          .trim();
-        if (!cleaned) throw new Error('Réponse IA vide.');
-        return JSON.parse(cleaned);
-      } catch (err) {
-        lastErr = err;
-        const msg = String(err?.message || '');
-        if (msg.includes('404') || msg.toLowerCase().includes('not found')) {
-          continue;
-        }
-        if (msg.includes('403') || msg.toLowerCase().includes('api-not-enabled') || msg.toLowerCase().includes('not been used')) {
-          throw new Error(
-            'Activez Firebase AI Logic (Gemini Developer API) dans Firebase Console > Création > AI Logic.'
-          );
-        }
-        throw err;
-      }
-    }
-    throw lastErr || new Error("Impossible d'analyser le justificatif.");
-  }
-
-  // Fallback Canvas / clé manuelle
-  const trimmedKey = String(customApiKey || '').trim();
-  if (!isCanvasRuntime && !trimmedKey) {
-    throw new Error('Firebase AI Logic non actif.');
-  }
-
-  const apiKey = isCanvasRuntime ? '' : trimmedKey;
-  const payload = {
-    contents: [
-      {
-        role: 'user',
-        parts: [
-          { text: prompt },
-          {
-            inlineData: {
-              mimeType,
-              data: base64Data
-            }
-          }
-        ]
-      }
-    ],
-    generationConfig: {
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: 'OBJECT',
-        properties: {
-          date: { type: 'STRING' },
-          merchant: { type: 'STRING' },
-          amount: { type: 'NUMBER' },
-          category: { type: 'STRING' },
-          description: { type: 'STRING' }
-        },
-        propertyOrdering: ['date', 'merchant', 'amount', 'category', 'description']
-      }
-    }
-  };
-
-  const { rawText } = await callGeminiGenerate(apiKey, payload);
-  const cleaned = String(rawText || '')
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
-  if (!cleaned) throw new Error('Réponse IA vide.');
-  return JSON.parse(cleaned);
-};
-
-const testGeminiKey = async () => {
-  if (!firebaseAI) {
-    throw new Error('Firebase n’est pas encore connecté sur cette instance.');
-  }
-  const models = ['gemini-3.8-flash', 'gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-2.5-flash-lite'];
-  let lastErr = null;
-  for (const modelName of models) {
-    try {
-      const model = getGenerativeModel(firebaseAI, { model: modelName });
-      await model.generateContent('Réponds uniquement OK.');
-      return { providerLabel: 'Firebase AI Logic', modelId: modelName };
-    } catch (err) {
-      lastErr = err;
-      const msg = String(err?.message || '');
-      if (msg.includes('404') || msg.toLowerCase().includes('not found')) continue;
-      if (msg.includes('403') || msg.toLowerCase().includes('api-not-enabled') || msg.toLowerCase().includes('not been used')) {
-        throw new Error(
-          'Activez Firebase AI Logic (Gemini Developer API) dans Firebase Console > Création > AI Logic.'
-        );
-      }
-      throw err;
-    }
-  }
-  throw lastErr || new Error('Test IA échoué.');
+  const localData = await analyzeReceiptLocally(dataUrl, categories, onProgress);
+  return { data: localData, engine: 'ocr', detail: 'FR/EN/DE' };
 };
 
 /**
@@ -1063,6 +1143,7 @@ const ExpenseFormSheet = ({
   // États traitement & validation inline
   const [isCompressing, setIsCompressing] = useState(false);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [scanProgress, setScanProgress] = useState(0);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [aiFilledFields, setAiFilledFields] = useState({});
   const [fieldErrors, setFieldErrors] = useState({});
@@ -1186,11 +1267,13 @@ const ExpenseFormSheet = ({
       return;
     }
     setIsAnalyzing(true);
+    setScanProgress(0);
     try {
-      const data = await analyzeReceiptWithGemini(
+      const { data, engine } = await analyzeReceiptSmart(
         receiptDataUrl,
         settings.categories,
-        settings.geminiApiKey
+        settings.openRouterApiKey,
+        (pct) => setScanProgress(pct)
       );
       const flashed = {};
       if (data.date && /^\d{4}-\d{2}-\d{2}$/.test(data.date)) {
@@ -1215,14 +1298,32 @@ const ExpenseFormSheet = ({
       }
       setAiFilledFields(flashed);
       setFieldErrors({});
-      addToast('Champs pré-remplis par l’IA. Vérifiez avant envoi.', 'success');
+      const foundCount = Object.keys(flashed).length;
+      if (foundCount > 0) {
+        const sourceLabel =
+          engine === 'ai'
+            ? 'par l’IA Vision'
+            : engine === 'ocr-fallback'
+            ? 'via OCR local (secours)'
+            : 'via OCR local';
+        addToast(
+          `${foundCount} champ${foundCount > 1 ? 's' : ''} pré-rempli${foundCount > 1 ? 's' : ''} ${sourceLabel}. Vérifiez avant envoi.`,
+          'success'
+        );
+      } else {
+        addToast(
+          'Texte trop flou pour être lu automatiquement. Complétez les champs manuellement.',
+          'warning'
+        );
+      }
     } catch (err) {
       addToast(
-        err?.message || 'Analyse IA indisponible. Complétez les champs manuellement.',
+        err?.message || 'Analyse impossible. Complétez les champs manuellement.',
         'warning'
       );
     } finally {
       setIsAnalyzing(false);
+      setScanProgress(0);
     }
   };
 
@@ -1470,11 +1571,13 @@ const ExpenseFormSheet = ({
                         >
                           {isAnalyzing ? (
                             <>
-                              <RefreshCw className="w-3.5 h-3.5 animate-spin" /> Lecture IA...
+                              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                              {scanProgress > 0 ? `OCR ${scanProgress} %` : 'Analyse en cours...'}
                             </>
                           ) : (
                             <>
-                              <Sparkles className="w-3.5 h-3.5" /> Pré-remplir par IA
+                              <Sparkles className="w-3.5 h-3.5" />
+                              {settings.openRouterApiKey ? 'Smart Scan IA' : 'Lire le ticket (OCR)'}
                             </>
                           )}
                         </button>
@@ -2667,9 +2770,9 @@ function AssoFraisContent() {
   // Profil & Paramètres
   const [profileForm, setProfileForm] = useState({ name: '', email: '', iban: '', defaultCv: '5' });
   const [assocNameDraft, setAssocNameDraft] = useState(DEFAULT_SETTINGS.associationName);
-  const [geminiKeyDraft, setGeminiKeyDraft] = useState('');
-  const [showGeminiKey, setShowGeminiKey] = useState(false);
-  const [testingGeminiKey, setTestingGeminiKey] = useState(false);
+  const [openRouterKeyDraft, setOpenRouterKeyDraft] = useState('');
+  const [showOpenRouterKey, setShowOpenRouterKey] = useState(false);
+  const [testingOpenRouterKey, setTestingOpenRouterKey] = useState(false);
   const [newCat, setNewCat] = useState('');
   const [newProj, setNewProj] = useState('');
 
@@ -2865,8 +2968,8 @@ function AssoFraisContent() {
 
   useEffect(() => {
     setAssocNameDraft(settings.associationName || 'Mon Association');
-    setGeminiKeyDraft(settings.geminiApiKey || '');
-  }, [settings.associationName, settings.geminiApiKey]);
+    setOpenRouterKeyDraft(settings.openRouterApiKey || '');
+  }, [settings.associationName, settings.openRouterApiKey]);
 
   const currentUserId = user?.uid || 'local-user';
 
@@ -4515,51 +4618,84 @@ function AssoFraisContent() {
                   </div>
                 </div>
 
-                {/* Smart Scan IA via Firebase AI Logic (plan Spark gratuit, aucune clé API séparée) */}
-                {!isCanvasRuntime && (
-                  <div className="p-6 grid grid-cols-1 md:grid-cols-12 gap-5">
-                    <div className="md:col-span-4">
-                      <div className="flex items-center gap-2">
-                        <h2 className="text-sm font-semibold text-[#121714]">Smart Scan IA (Gemini)</h2>
-                        <span
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-medium border ${
-                            firebaseAI
-                              ? 'bg-[#E9F3F0] text-[#0F5C4D] border-[#B8DDD3]'
-                              : 'bg-[#F2F4F2] text-[#717E77] border-[#121714]/10'
-                          }`}
-                        >
-                          {firebaseAI ? 'Firebase AI' : 'Mode local'}
-                        </span>
-                      </div>
-                      <p className="text-xs text-[#717E77] mt-1 leading-relaxed">
-                        Connecté directement à votre projet Firebase (plan gratuit Spark, aucune clé API séparée à gérer).
-                      </p>
+                {/* Smart Scan IA hybride (OpenRouter Vision gratuit multilingue + secours OCR local FR/EN/DE) */}
+                <div className="p-6 grid grid-cols-1 md:grid-cols-12 gap-5">
+                  <div className="md:col-span-4">
+                    <div className="flex items-center gap-2">
+                      <h2 className="text-sm font-semibold text-[#121714]">Smart Scan IA</h2>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-medium border ${
+                          settings.openRouterApiKey
+                            ? 'bg-[#E9F3F0] text-[#0F5C4D] border-[#B8DDD3]'
+                            : 'bg-[#F2F4F2] text-[#4B5751] border-[#121714]/10'
+                        }`}
+                      >
+                        {settings.openRouterApiKey ? 'IA Vision active' : 'OCR local (FR/EN/DE)'}
+                      </span>
                     </div>
-                    <div className="md:col-span-8 flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-[#F6F7F5] border border-[#121714]/8">
-                      <p className="text-xs text-[#4B5751] leading-relaxed">
-                        Assurez-vous d’avoir activé <strong>AI Logic → Gemini Developer API</strong> dans votre console Firebase.
-                      </p>
+                    <p className="text-xs text-[#717E77] mt-1 leading-relaxed">
+                      IA Vision multilingue gratuite via OpenRouter (stockée uniquement dans Firebase). En l’absence de clé, l’OCR local prend le relais.
+                    </p>
+                  </div>
+                  <div className="md:col-span-8 space-y-2.5">
+                    <div className="flex items-center gap-2">
+                      <div className="relative flex-1">
+                        <KeyRound className="w-4 h-4 text-[#717E77] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type={showOpenRouterKey ? 'text' : 'password'}
+                          value={openRouterKeyDraft}
+                          onChange={(e) => setOpenRouterKeyDraft(e.target.value)}
+                          placeholder="sk-or-v1-..."
+                          autoComplete="off"
+                          className="w-full pl-9 pr-10 py-2.5 rounded-xl border border-[#121714]/14 font-mono text-xs bg-white text-[#121714] outline-none focus:border-[#0F5C4D]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowOpenRouterKey((v) => !v)}
+                          aria-label={showOpenRouterKey ? 'Masquer la clé' : 'Afficher la clé'}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#717E77] hover:text-[#121714]"
+                        >
+                          {showOpenRouterKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
                       <button
                         type="button"
-                        disabled={testingGeminiKey || !firebaseAI}
+                        disabled={testingOpenRouterKey || !openRouterKeyDraft.trim()}
                         onClick={async () => {
-                          setTestingGeminiKey(true);
+                          setTestingOpenRouterKey(true);
                           try {
-                            const { providerLabel, modelId } = await testGeminiKey();
-                            addToast(`Connexion IA réussie (${providerLabel} · ${modelId}).`, 'success');
+                            const modelUsed = await testOpenRouterKey(openRouterKeyDraft);
+                            addToast(`IA Vision opérationnelle (${modelUsed}).`, 'success');
                           } catch (err) {
-                            addToast(err?.message || 'Test IA échoué.', 'error');
+                            addToast(err?.message || 'Test OpenRouter échoué.', 'error');
                           } finally {
-                            setTestingGeminiKey(false);
+                            setTestingOpenRouterKey(false);
                           }
                         }}
-                        className="af-press af-btn-primary px-4 py-2 rounded-xl bg-[#0F5C4D] text-white text-xs font-medium shrink-0 disabled:opacity-50"
+                        className="af-press af-btn-secondary px-3.5 py-2.5 rounded-xl border border-[#121714]/14 bg-white text-[#121714] text-xs font-medium shrink-0 disabled:opacity-50"
                       >
-                        {testingGeminiKey ? 'Test en cours...' : 'Tester le Smart Scan IA'}
+                        {testingOpenRouterKey ? 'Test...' : 'Tester'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleSaveSettings(
+                            { ...settings, openRouterApiKey: openRouterKeyDraft.trim() },
+                            openRouterKeyDraft.trim()
+                              ? 'Clé OpenRouter enregistrée dans Firebase.'
+                              : 'Clé retirée : retour à l’OCR local.'
+                          )
+                        }
+                        className="af-press af-btn-primary px-4 py-2.5 rounded-xl bg-[#0F5C4D] text-white text-xs font-medium shrink-0"
+                      >
+                        Enregistrer
                       </button>
                     </div>
+                    <p className="text-[11px] text-[#717E77] leading-relaxed">
+                      Créez une clé gratuite (sans carte bancaire) sur <span className="font-mono text-[#4B5751]">openrouter.ai/keys</span> (~50 scans IA/jour). Comprend toutes les langues (FR, EN, DE, ES…).
+                    </p>
                   </div>
-                )}
+                </div>
               </div>
             </div>
           )}
