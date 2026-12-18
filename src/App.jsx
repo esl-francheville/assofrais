@@ -35,6 +35,7 @@ import {
   query,
   where
 } from 'firebase/firestore';
+import { getAI, getGenerativeModel, GoogleAIBackend } from 'firebase/ai';
 
 // ============================================================================
 // 1. INITIALISATION FIREBASE SÉCURISÉE (VARIABLES .ENV / VERCEL OU CANVAS)
@@ -42,6 +43,7 @@ import {
 let firebaseApp = null;
 let auth = null;
 let db = null;
+let firebaseAI = null;
 let firebaseEnabled = false;
 
 const env = typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env : {};
@@ -76,6 +78,11 @@ try {
     firebaseApp = getApps().length > 0 ? getApps()[0] : initializeApp(resolvedConfig);
     auth = getAuth(firebaseApp);
     db = getFirestore(firebaseApp);
+    try {
+      firebaseAI = getAI(firebaseApp, { backend: new GoogleAIBackend() });
+    } catch (aiErr) {
+      console.warn('Firebase AI Logic non initialisé:', aiErr);
+    }
     firebaseEnabled = true;
   }
 } catch (err) {
@@ -453,19 +460,11 @@ const analyzeReceiptWithGemini = async (dataUrl, categories, customApiKey = '') 
   const base64Parts = String(dataUrl || '').split(',');
   if (base64Parts.length < 2) throw new Error('Image invalide pour analyse.');
 
-  const trimmedKey = String(customApiKey || '').trim();
-  if (!isCanvasRuntime && !trimmedKey) {
-    throw new Error(
-      'Smart Scan IA non configuré. Le trésorier peut ajouter la clé Gemini dans Paramètres.'
-    );
-  }
-
   const header = base64Parts[0];
   const base64Data = base64Parts[1];
   const mimeMatch = header.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64$/);
   const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
 
-  const apiKey = isCanvasRuntime ? '' : trimmedKey;
   const prompt = `Analyse ce justificatif de note de frais (ticket de caisse ou facture) pour une association française.
 Extrais les informations suivantes au format JSON :
 - date : date du justificatif au format YYYY-MM-DD (vide si introuvable)
@@ -474,6 +473,65 @@ Extrais les informations suivantes au format JSON :
 - category : choisis la catégorie la plus pertinente parmi : ${categories.join(', ')}
 - description : courte description en français (ex: "Déjeuner réunion bureau")`;
 
+  const responseSchema = {
+    type: 'object',
+    properties: {
+      date: { type: 'string' },
+      merchant: { type: 'string' },
+      amount: { type: 'number' },
+      category: { type: 'string' },
+      description: { type: 'string' }
+    }
+  };
+
+  // Chemin principal en production : Firebase AI Logic (gratuit plan Spark, aucune clé API séparée)
+  if (!isCanvasRuntime && firebaseAI) {
+    const models = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
+    let lastErr = null;
+    for (const modelName of models) {
+      try {
+        const model = getGenerativeModel(firebaseAI, {
+          model: modelName,
+          generationConfig: {
+            responseMimeType: 'application/json',
+            responseSchema
+          }
+        });
+        const result = await model.generateContent([
+          prompt,
+          { inlineData: { data: base64Data, mimeType } }
+        ]);
+        const rawText = result?.response?.text?.() || '';
+        const cleaned = String(rawText)
+          .replace(/^```(?:json)?\s*/i, '')
+          .replace(/\s*```$/i, '')
+          .trim();
+        if (!cleaned) throw new Error('Réponse IA vide.');
+        return JSON.parse(cleaned);
+      } catch (err) {
+        lastErr = err;
+        const msg = String(err?.message || '');
+        if (msg.includes('404') || msg.toLowerCase().includes('not found')) {
+          continue;
+        }
+        if (msg.includes('403') || msg.toLowerCase().includes('api-not-enabled') || msg.toLowerCase().includes('not been used')) {
+          throw new Error(
+            'Activez Firebase AI Logic (Gemini Developer API) dans Firebase Console > Création > AI Logic.'
+          );
+        }
+        throw err;
+      }
+    }
+    throw lastErr || new Error("Impossible d'analyser le justificatif.");
+  }
+
+  // Fallback Canvas / clé manuelle
+  const trimmedKey = String(customApiKey || '').trim();
+  if (!isCanvasRuntime && !trimmedKey) {
+    throw new Error('Firebase AI Logic non actif.');
+  }
+
+  const apiKey = isCanvasRuntime ? '' : trimmedKey;
   const payload = {
     contents: [
       {
@@ -514,16 +572,30 @@ Extrais les informations suivantes au format JSON :
   return JSON.parse(cleaned);
 };
 
-const testGeminiKey = async (customApiKey) => {
-  const trimmedKey = String(customApiKey || '').trim();
-  if (!trimmedKey) throw new Error('Saisissez une clé API avant de tester.');
-  const { provider, modelId } = await callGeminiGenerate(trimmedKey, {
-    contents: [{ role: 'user', parts: [{ text: 'Réponds uniquement OK.' }] }]
-  });
-  return {
-    providerLabel: provider === 'vertex' ? 'Vertex AI' : 'AI Studio',
-    modelId
-  };
+const testGeminiKey = async () => {
+  if (!firebaseAI) {
+    throw new Error('Firebase n’est pas encore connecté sur cette instance.');
+  }
+  const models = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
+  let lastErr = null;
+  for (const modelName of models) {
+    try {
+      const model = getGenerativeModel(firebaseAI, { model: modelName });
+      await model.generateContent('Réponds uniquement OK.');
+      return { providerLabel: 'Firebase AI Logic', modelId: modelName };
+    } catch (err) {
+      lastErr = err;
+      const msg = String(err?.message || '');
+      if (msg.includes('404') || msg.toLowerCase().includes('not found')) continue;
+      if (msg.includes('403') || msg.toLowerCase().includes('api-not-enabled') || msg.toLowerCase().includes('not been used')) {
+        throw new Error(
+          'Activez Firebase AI Logic (Gemini Developer API) dans Firebase Console > Création > AI Logic.'
+        );
+      }
+      throw err;
+    }
+  }
+  throw lastErr || new Error('Test IA échoué.');
 };
 
 /**
@@ -4432,7 +4504,7 @@ function AssoFraisContent() {
                   </div>
                 </div>
 
-                {/* Smart Scan IA (Clé Gemini stockée uniquement dans Firebase) */}
+                {/* Smart Scan IA via Firebase AI Logic (plan Spark gratuit, aucune clé API séparée) */}
                 {!isCanvasRuntime && (
                   <div className="p-6 grid grid-cols-1 md:grid-cols-12 gap-5">
                     <div className="md:col-span-4">
@@ -4440,75 +4512,40 @@ function AssoFraisContent() {
                         <h2 className="text-sm font-semibold text-[#121714]">Smart Scan IA (Gemini)</h2>
                         <span
                           className={`px-2 py-0.5 rounded-full text-[10px] font-medium border ${
-                            settings.geminiApiKey
+                            firebaseAI
                               ? 'bg-[#E9F3F0] text-[#0F5C4D] border-[#B8DDD3]'
                               : 'bg-[#F2F4F2] text-[#717E77] border-[#121714]/10'
                           }`}
                         >
-                          {settings.geminiApiKey ? 'Actif' : 'Non configuré'}
+                          {firebaseAI ? 'Firebase AI' : 'Mode local'}
                         </span>
                       </div>
                       <p className="text-xs text-[#717E77] mt-1 leading-relaxed">
-                        Enregistrée uniquement dans Firebase (accessible aux membres connectés, jamais publiée sur GitHub).
+                        Connecté directement à votre projet Firebase (plan gratuit Spark, aucune clé API séparée à gérer).
                       </p>
                     </div>
-                    <div className="md:col-span-8 space-y-2.5">
-                      <div className="flex items-center gap-2">
-                        <div className="relative flex-1">
-                          <KeyRound className="w-4 h-4 text-[#717E77] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                          <input
-                            type={showGeminiKey ? 'text' : 'password'}
-                            value={geminiKeyDraft}
-                            onChange={(e) => setGeminiKeyDraft(e.target.value)}
-                            placeholder="AQ.Ab... ou AIzaSy..."
-                            autoComplete="off"
-                            className="w-full pl-9 pr-10 py-2.5 rounded-xl border border-[#121714]/14 font-mono text-xs bg-white text-[#121714] outline-none focus:border-[#0F5C4D]"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => setShowGeminiKey((v) => !v)}
-                            aria-label={showGeminiKey ? 'Masquer la clé' : 'Afficher la clé'}
-                            className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#717E77] hover:text-[#121714]"
-                          >
-                            {showGeminiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                          </button>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={testingGeminiKey || !geminiKeyDraft.trim()}
-                          onClick={async () => {
-                            setTestingGeminiKey(true);
-                            try {
-                              const { providerLabel, modelId } = await testGeminiKey(geminiKeyDraft);
-                              addToast(`Connexion IA réussie (${providerLabel} · ${modelId}).`, 'success');
-                            } catch (err) {
-                              addToast(err?.message || 'Test de la clé échoué.', 'error');
-                            } finally {
-                              setTestingGeminiKey(false);
-                            }
-                          }}
-                          className="af-press af-btn-secondary px-3.5 py-2.5 rounded-xl border border-[#121714]/14 bg-white text-[#121714] text-xs font-medium shrink-0 disabled:opacity-50"
-                        >
-                          {testingGeminiKey ? 'Test...' : 'Tester'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            handleSaveSettings(
-                              { ...settings, geminiApiKey: geminiKeyDraft.trim() },
-                              geminiKeyDraft.trim()
-                                ? 'Clé Gemini enregistrée dans Firebase.'
-                                : 'Clé Gemini retirée.'
-                            )
-                          }
-                          className="af-press af-btn-primary px-4 py-2.5 rounded-xl bg-[#0F5C4D] text-white text-xs font-medium shrink-0"
-                        >
-                          Enregistrer
-                        </button>
-                      </div>
-                      <p className="text-[11px] text-[#717E77] leading-relaxed">
-                        Conseil sécurité : dans Google Cloud Console, restreignez cette clé aux référents HTTP de votre adresse GitHub Pages (<span className="font-mono">https://votre-compte.github.io/*</span>).
+                    <div className="md:col-span-8 flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-[#F6F7F5] border border-[#121714]/8">
+                      <p className="text-xs text-[#4B5751] leading-relaxed">
+                        Assurez-vous d’avoir activé <strong>AI Logic → Gemini Developer API</strong> dans votre console Firebase.
                       </p>
+                      <button
+                        type="button"
+                        disabled={testingGeminiKey || !firebaseAI}
+                        onClick={async () => {
+                          setTestingGeminiKey(true);
+                          try {
+                            const { providerLabel, modelId } = await testGeminiKey();
+                            addToast(`Connexion IA réussie (${providerLabel} · ${modelId}).`, 'success');
+                          } catch (err) {
+                            addToast(err?.message || 'Test IA échoué.', 'error');
+                          } finally {
+                            setTestingGeminiKey(false);
+                          }
+                        }}
+                        className="af-press af-btn-primary px-4 py-2 rounded-xl bg-[#0F5C4D] text-white text-xs font-medium shrink-0 disabled:opacity-50"
+                      >
+                        {testingGeminiKey ? 'Test en cours...' : 'Tester le Smart Scan IA'}
+                      </button>
                     </div>
                   </div>
                 )}
