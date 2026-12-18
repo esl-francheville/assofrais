@@ -1,0 +1,19 @@
+{
+  "name": "AssoFrais — Notes de frais associatives",
+  "short_name": "AssoFrais",
+  "description": "Gestion simple des notes de frais et indemnités kilométriques pour votre association.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#F6F7F5",
+  "theme_color": "#0F5C4D",
+  "lang": "fr",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

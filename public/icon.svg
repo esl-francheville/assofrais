@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="112" fill="#0F5C4D"/>
+  <rect x="44" y="44" width="424" height="424" rx="84" fill="none" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="8"/>
+  <text x="256" y="302" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="700" font-size="196" letter-spacing="-8" fill="#FFFFFF">AF</text>
+</svg>
