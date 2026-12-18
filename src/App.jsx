@@ -334,7 +334,8 @@ const compressImageFile = (file) => {
  * Analyse OCR structurée via l'API Gemini :
  * - Sur GitHub Pages : utilise la clé renseignée par le trésorier dans Paramètres
  *   (stockée uniquement dans Firebase derrière l'authentification, jamais dans le dépôt public).
- * - En environnement Canvas : utilise l'accès Gemini intégré.
+ * - Sélectionne automatiquement le premier modèle Gemini Flash disponible pour cette clé
+ *   (avec découverte dynamique via ListModels en cas de 404).
  */
 const analyzeReceiptWithGemini = async (dataUrl, categories, customApiKey = '') => {
   const base64Parts = String(dataUrl || '').split(',');
@@ -352,10 +353,7 @@ const analyzeReceiptWithGemini = async (dataUrl, categories, customApiKey = '') 
   const mimeMatch = header.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64$/);
   const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
 
-  const model = isCanvasRuntime ? 'gemini-3-flash-preview' : 'gemini-2.5-flash';
   const apiKey = isCanvasRuntime ? '' : trimmedKey;
-  const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
-
   const prompt = `Analyse ce justificatif de note de frais (ticket de caisse ou facture) pour une association française.
 Extrais les informations suivantes au format JSON :
 - date : date du justificatif au format YYYY-MM-DD (vide si introuvable)
@@ -395,33 +393,79 @@ Extrais les informations suivantes au format JSON :
     }
   };
 
-  const delays = [1000, 2000];
-  let lastError = null;
-
-  for (let attempt = 0; attempt <= delays.length; attempt++) {
-    try {
-      const response = await fetch(apiUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      if (response.status === 400 || response.status === 403) {
-        throw new Error('Clé API Gemini invalide ou bloquée par restriction de domaine.');
-      }
-      if (!response.ok) throw new Error(`Statut API ${response.status}`);
+  const callModel = async (modelId) => {
+    const cleanId = String(modelId).replace(/^models\//, '');
+    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanId)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const response = await fetch(apiUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (response.ok) {
       const result = await response.json();
       let rawText = result?.candidates?.[0]?.content?.parts?.[0]?.text || '';
       rawText = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
       if (!rawText) throw new Error('Réponse IA vide.');
-      return JSON.parse(rawText);
-    } catch (err) {
-      lastError = err;
-      if (err?.message?.includes('invalide') || attempt >= delays.length) {
-        break;
+      return { ok: true, data: JSON.parse(rawText) };
+    }
+    const errJson = await response.json().catch(() => null);
+    return {
+      ok: false,
+      status: response.status,
+      message: errJson?.error?.message || `Statut API ${response.status}`
+    };
+  };
+
+  const candidates = isCanvasRuntime
+    ? ['gemini-3-flash-preview', 'gemini-2.5-flash']
+    : ['gemini-2.5-flash', 'gemini-3-flash-preview', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
+
+  let lastError = null;
+
+  for (const modelId of candidates) {
+    const res = await callModel(modelId);
+    if (res.ok) return res.data;
+    if (res.status === 400 || res.status === 403) {
+      throw new Error('Clé API Gemini invalide ou Generative Language API non activée sur ce projet.');
+    }
+    if (res.status === 429) {
+      throw new Error('Quota gratuit Gemini temporairement atteint. Réessayez dans une minute.');
+    }
+    lastError = new Error(res.message);
+    if (res.status !== 404) break;
+  }
+
+  // Fallback dynamique : interroge ListModels pour trouver un modèle actif autorisé pour cette clé
+  if (!isCanvasRuntime) {
+    try {
+      const listRes = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`
+      );
+      if (listRes.ok) {
+        const listData = await listRes.json();
+        const available = (listData?.models || [])
+          .filter(
+            (m) =>
+              Array.isArray(m.supportedGenerationMethods) &&
+              m.supportedGenerationMethods.includes('generateContent') &&
+              /gemini/i.test(m.name || '')
+          )
+          .sort((a, b) => {
+            const aFlash = /flash/i.test(a.name) ? 0 : 1;
+            const bFlash = /flash/i.test(b.name) ? 0 : 1;
+            return aFlash - bFlash;
+          });
+
+        for (const m of available.slice(0, 3)) {
+          const res = await callModel(m.name);
+          if (res.ok) return res.data;
+        }
       }
-      await new Promise((r) => setTimeout(r, delays[attempt]));
+    } catch {
+      // ignore et remonte la dernière erreur
     }
   }
+
   throw lastError || new Error("Impossible d'analyser le justificatif.");
 };
 
