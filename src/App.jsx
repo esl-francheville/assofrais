@@ -393,12 +393,24 @@ Extrais les informations suivantes au format JSON :
     }
   };
 
+  const fetchWithTimeout = async (url, options = {}, timeoutMs = 20000) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, { ...options, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const authHeaders = apiKey ? { 'x-goog-api-key': apiKey } : {};
+
   const callModel = async (modelId) => {
     const cleanId = String(modelId).replace(/^models\//, '');
-    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanId)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const response = await fetch(apiUrl, {
+    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanId)}:generateContent`;
+    const response = await fetchWithTimeout(apiUrl, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify(payload)
     });
     if (response.ok) {
@@ -425,8 +437,10 @@ Extrais les informations suivantes au format JSON :
   for (const modelId of candidates) {
     const res = await callModel(modelId);
     if (res.ok) return res.data;
-    if (res.status === 400 || res.status === 403) {
-      throw new Error('Clé API Gemini invalide ou Generative Language API non activée sur ce projet.');
+    if (res.status === 400 || res.status === 401 || res.status === 403) {
+      throw new Error(
+        res.message || 'Clé API Gemini invalide ou Generative Language API non activée sur ce projet.'
+      );
     }
     if (res.status === 429) {
       throw new Error('Quota gratuit Gemini temporairement atteint. Réessayez dans une minute.');
@@ -438,8 +452,10 @@ Extrais les informations suivantes au format JSON :
   // Fallback dynamique : interroge ListModels pour trouver un modèle actif autorisé pour cette clé
   if (!isCanvasRuntime) {
     try {
-      const listRes = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`
+      const listRes = await fetchWithTimeout(
+        'https://generativelanguage.googleapis.com/v1beta/models',
+        { headers: authHeaders },
+        12000
       );
       if (listRes.ok) {
         const listData = await listRes.json();
@@ -4402,7 +4418,7 @@ function AssoFraisContent() {
                             type={showGeminiKey ? 'text' : 'password'}
                             value={geminiKeyDraft}
                             onChange={(e) => setGeminiKeyDraft(e.target.value)}
-                            placeholder="AIzaSy..."
+                            placeholder="AQ.Ab... ou AIzaSy..."
                             autoComplete="off"
                             className="w-full pl-9 pr-10 py-2.5 rounded-xl border border-[#121714]/14 font-mono text-xs bg-white text-[#121714] outline-none focus:border-[#0F5C4D]"
                           />
