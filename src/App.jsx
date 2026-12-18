@@ -332,11 +332,123 @@ const compressImageFile = (file) => {
 
 /**
  * Analyse OCR structurée via l'API Gemini :
- * - Sur GitHub Pages : utilise la clé renseignée par le trésorier dans Paramètres
- *   (stockée uniquement dans Firebase derrière l'authentification, jamais dans le dépôt public).
- * - Sélectionne automatiquement le premier modèle Gemini Flash disponible pour cette clé
- *   (avec découverte dynamique via ListModels en cas de 404).
+ * - Clé "AQ...." (Vertex AI Express Mode / Compte de service Google Cloud) :
+ *   utilise https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent
+ * - Clé "AIza..." (Google AI Studio) :
+ *   utilise https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent
+ * - Clé toujours transmise via l'en-tête HTTP "x-goog-api-key".
  */
+const fetchWithTimeout = async (url, options = {}, timeoutMs = 20000) => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+const buildGeminiEndpoint = (provider, modelId) => {
+  const cleanId = String(modelId).replace(/^models\//, '');
+  if (provider === 'vertex') {
+    return `https://aiplatform.googleapis.com/v1/publishers/google/models/${encodeURIComponent(cleanId)}:generateContent`;
+  }
+  return `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanId)}:generateContent`;
+};
+
+const callGeminiGenerate = async (apiKey, bodyPayload, preferredModels) => {
+  const isExpressVertexKey = String(apiKey || '').startsWith('AQ.');
+  const authHeaders = apiKey ? { 'x-goog-api-key': apiKey } : {};
+
+  const providerOrder = isCanvasRuntime
+    ? ['aistudio']
+    : isExpressVertexKey
+    ? ['vertex', 'aistudio']
+    : ['aistudio', 'vertex'];
+
+  const models =
+    preferredModels ||
+    (isCanvasRuntime
+      ? ['gemini-3-flash-preview', 'gemini-2.5-flash']
+      : ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-3-flash-preview']);
+
+  let lastError = null;
+
+  for (const provider of providerOrder) {
+    for (const modelId of models) {
+      const apiUrl = buildGeminiEndpoint(provider, modelId);
+      const response = await fetchWithTimeout(apiUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify(bodyPayload)
+      });
+
+      if (response.ok) {
+        const result = await response.json();
+        const rawText = result?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+        return { provider, modelId, rawText };
+      }
+
+      const errJson = await response.json().catch(() => null);
+      const msg = errJson?.error?.message || `Statut API ${response.status}`;
+
+      if (response.status === 429) {
+        throw new Error('Quota gratuit Gemini temporairement atteint. Réessayez dans une minute.');
+      }
+      lastError = new Error(msg);
+
+      // Si 401/403 sur ce provider, inutile d'essayer d'autres modèles sur le même provider
+      if (response.status === 401 || response.status === 403) {
+        break;
+      }
+      // Si 400 (mauvaise requête / clé invalide), on essaie l'autre provider au cas où
+      if (response.status === 400) {
+        break;
+      }
+    }
+  }
+
+  // Fallback dynamique ListModels pour clés AI Studio
+  if (!isCanvasRuntime && !isExpressVertexKey) {
+    try {
+      const listRes = await fetchWithTimeout(
+        'https://generativelanguage.googleapis.com/v1beta/models',
+        { headers: authHeaders },
+        12000
+      );
+      if (listRes.ok) {
+        const listData = await listRes.json();
+        const available = (listData?.models || [])
+          .filter(
+            (m) =>
+              Array.isArray(m.supportedGenerationMethods) &&
+              m.supportedGenerationMethods.includes('generateContent') &&
+              /gemini/i.test(m.name || '')
+          )
+          .sort((a, b) => (/flash/i.test(a.name) ? 0 : 1) - (/flash/i.test(b.name) ? 0 : 1));
+
+        for (const m of available.slice(0, 2)) {
+          const cleanId = String(m.name).replace(/^models\//, '');
+          const response = await fetchWithTimeout(buildGeminiEndpoint('aistudio', cleanId), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...authHeaders },
+            body: JSON.stringify(bodyPayload)
+          });
+          if (response.ok) {
+            const result = await response.json();
+            const rawText = result?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+            return { provider: 'aistudio', modelId: cleanId, rawText };
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  throw lastError || new Error("Impossible d'analyser le justificatif.");
+};
+
 const analyzeReceiptWithGemini = async (dataUrl, categories, customApiKey = '') => {
   const base64Parts = String(dataUrl || '').split(',');
   if (base64Parts.length < 2) throw new Error('Image invalide pour analyse.');
@@ -393,96 +505,25 @@ Extrais les informations suivantes au format JSON :
     }
   };
 
-  const fetchWithTimeout = async (url, options = {}, timeoutMs = 20000) => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      return await fetch(url, { ...options, signal: controller.signal });
-    } finally {
-      clearTimeout(timer);
-    }
+  const { rawText } = await callGeminiGenerate(apiKey, payload);
+  const cleaned = String(rawText || '')
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  if (!cleaned) throw new Error('Réponse IA vide.');
+  return JSON.parse(cleaned);
+};
+
+const testGeminiKey = async (customApiKey) => {
+  const trimmedKey = String(customApiKey || '').trim();
+  if (!trimmedKey) throw new Error('Saisissez une clé API avant de tester.');
+  const { provider, modelId } = await callGeminiGenerate(trimmedKey, {
+    contents: [{ role: 'user', parts: [{ text: 'Réponds uniquement OK.' }] }]
+  });
+  return {
+    providerLabel: provider === 'vertex' ? 'Vertex AI' : 'AI Studio',
+    modelId
   };
-
-  const authHeaders = apiKey ? { 'x-goog-api-key': apiKey } : {};
-
-  const callModel = async (modelId) => {
-    const cleanId = String(modelId).replace(/^models\//, '');
-    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanId)}:generateContent`;
-    const response = await fetchWithTimeout(apiUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders },
-      body: JSON.stringify(payload)
-    });
-    if (response.ok) {
-      const result = await response.json();
-      let rawText = result?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-      rawText = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-      if (!rawText) throw new Error('Réponse IA vide.');
-      return { ok: true, data: JSON.parse(rawText) };
-    }
-    const errJson = await response.json().catch(() => null);
-    return {
-      ok: false,
-      status: response.status,
-      message: errJson?.error?.message || `Statut API ${response.status}`
-    };
-  };
-
-  const candidates = isCanvasRuntime
-    ? ['gemini-3-flash-preview', 'gemini-2.5-flash']
-    : ['gemini-2.5-flash', 'gemini-3-flash-preview', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
-
-  let lastError = null;
-
-  for (const modelId of candidates) {
-    const res = await callModel(modelId);
-    if (res.ok) return res.data;
-    if (res.status === 400 || res.status === 401 || res.status === 403) {
-      throw new Error(
-        res.message || 'Clé API Gemini invalide ou Generative Language API non activée sur ce projet.'
-      );
-    }
-    if (res.status === 429) {
-      throw new Error('Quota gratuit Gemini temporairement atteint. Réessayez dans une minute.');
-    }
-    lastError = new Error(res.message);
-    if (res.status !== 404) break;
-  }
-
-  // Fallback dynamique : interroge ListModels pour trouver un modèle actif autorisé pour cette clé
-  if (!isCanvasRuntime) {
-    try {
-      const listRes = await fetchWithTimeout(
-        'https://generativelanguage.googleapis.com/v1beta/models',
-        { headers: authHeaders },
-        12000
-      );
-      if (listRes.ok) {
-        const listData = await listRes.json();
-        const available = (listData?.models || [])
-          .filter(
-            (m) =>
-              Array.isArray(m.supportedGenerationMethods) &&
-              m.supportedGenerationMethods.includes('generateContent') &&
-              /gemini/i.test(m.name || '')
-          )
-          .sort((a, b) => {
-            const aFlash = /flash/i.test(a.name) ? 0 : 1;
-            const bFlash = /flash/i.test(b.name) ? 0 : 1;
-            return aFlash - bFlash;
-          });
-
-        for (const m of available.slice(0, 3)) {
-          const res = await callModel(m.name);
-          if (res.ok) return res.data;
-        }
-      }
-    } catch {
-      // ignore et remonte la dernière erreur
-    }
-  }
-
-  throw lastError || new Error("Impossible d'analyser le justificatif.");
 };
 
 /**
@@ -2545,6 +2586,7 @@ function AssoFraisContent() {
   const [assocNameDraft, setAssocNameDraft] = useState(DEFAULT_SETTINGS.associationName);
   const [geminiKeyDraft, setGeminiKeyDraft] = useState('');
   const [showGeminiKey, setShowGeminiKey] = useState(false);
+  const [testingGeminiKey, setTestingGeminiKey] = useState(false);
   const [newCat, setNewCat] = useState('');
   const [newProj, setNewProj] = useState('');
 
@@ -4431,6 +4473,24 @@ function AssoFraisContent() {
                             {showGeminiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                           </button>
                         </div>
+                        <button
+                          type="button"
+                          disabled={testingGeminiKey || !geminiKeyDraft.trim()}
+                          onClick={async () => {
+                            setTestingGeminiKey(true);
+                            try {
+                              const { providerLabel, modelId } = await testGeminiKey(geminiKeyDraft);
+                              addToast(`Connexion IA réussie (${providerLabel} · ${modelId}).`, 'success');
+                            } catch (err) {
+                              addToast(err?.message || 'Test de la clé échoué.', 'error');
+                            } finally {
+                              setTestingGeminiKey(false);
+                            }
+                          }}
+                          className="af-press af-btn-secondary px-3.5 py-2.5 rounded-xl border border-[#121714]/14 bg-white text-[#121714] text-xs font-medium shrink-0 disabled:opacity-50"
+                        >
+                          {testingGeminiKey ? 'Test...' : 'Tester'}
+                        </button>
                         <button
                           type="button"
                           onClick={() =>
