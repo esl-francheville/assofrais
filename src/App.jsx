@@ -36,6 +36,7 @@ import {
   where
 } from 'firebase/firestore';
 import { getAI, getGenerativeModel, GoogleAIBackend } from 'firebase/ai';
+import { initializeAppCheck, ReCaptchaV3Provider } from 'firebase/app-check';
 
 // ============================================================================
 // 1. INITIALISATION FIREBASE SÉCURISÉE (VARIABLES .ENV / VERCEL OU CANVAS)
@@ -76,6 +77,16 @@ try {
 
   if (resolvedConfig && resolvedConfig.apiKey) {
     firebaseApp = getApps().length > 0 ? getApps()[0] : initializeApp(resolvedConfig);
+    if (!isCanvasRuntime && env.VITE_RECAPTCHA_SITE_KEY) {
+      try {
+        initializeAppCheck(firebaseApp, {
+          provider: new ReCaptchaV3Provider(env.VITE_RECAPTCHA_SITE_KEY),
+          isTokenAutoRefreshEnabled: true
+        });
+      } catch (appCheckErr) {
+        console.warn('App Check non initialisé:', appCheckErr);
+      }
+    }
     auth = getAuth(firebaseApp);
     db = getFirestore(firebaseApp);
     try {
