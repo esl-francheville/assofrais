@@ -497,7 +497,7 @@ Extrais les informations suivantes au format JSON :
 
   // Chemin principal en production : Firebase AI Logic (gratuit plan Spark, aucune clé API séparée)
   if (!isCanvasRuntime && firebaseAI) {
-    const models = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
+    const models = ['gemini-3.8-flash', 'gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-2.5-flash-lite'];
     let lastErr = null;
     for (const modelName of models) {
       try {
@@ -587,7 +587,7 @@ const testGeminiKey = async () => {
   if (!firebaseAI) {
     throw new Error('Firebase n’est pas encore connecté sur cette instance.');
   }
-  const models = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
+  const models = ['gemini-3.8-flash', 'gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-2.5-flash-lite'];
   let lastErr = null;
   for (const modelName of models) {
     try {
